@@ -38,7 +38,7 @@ func (m *canonMap[T]) Load(key T) *T {
 	hash := m.hash(abi.NoEscape(unsafe.Pointer(&key)), m.seed)
 
 	i := m.root.Load()
-	hashShift := 8 * goarch.PtrSize
+	hashShift := uint(8 * goarch.PtrSize)
 	for hashShift != 0 {
 		hashShift -= nChildrenLog2
 
@@ -47,8 +47,7 @@ func (m *canonMap[T]) Load(key T) *T {
 			return nil
 		}
 		if n.isEntry {
-			v, _ := n.entry().lookup(key)
-			return v
+			return n.entry().lookup(key, hash)
 		}
 		i = n.indirect()
 	}
@@ -81,7 +80,7 @@ func (m *canonMap[T]) LoadOrStore(key T) *T {
 				// We found an existing entry, which is as far as we can go.
 				// If it stays this way, we'll have to replace it with an
 				// indirect node.
-				if v, _ := n.entry().lookup(key); v != nil {
+				if v := n.entry().lookup(key, hash); v != nil {
 					return v
 				}
 				haveInsertPoint = true
@@ -113,7 +112,7 @@ func (m *canonMap[T]) LoadOrStore(key T) *T {
 	var oldEntry *entry[T]
 	if n != nil {
 		oldEntry = n.entry()
-		if v, _ := oldEntry.lookup(key); v != nil {
+		if v := oldEntry.lookup(key, hash); v != nil {
 			// Easy case: by loading again, it turns out exactly what we wanted is here!
 			return v
 		}
@@ -218,7 +217,7 @@ func (m *canonMap[T]) cleanup(hash uintptr, wp weak.Pointer[T]) {
 			// somebody else's work, such as someone trying to insert an
 			// entry with the same hash (probably the same value) then
 			// great, they'll back out without taking the lock.
-			newEntry := n.entry().prune()
+			newEntry := n.entry().pruneDead(wp)
 			if newEntry == nil {
 				slot.Store(nil)
 			} else {
@@ -323,18 +322,27 @@ func newEntryNode[T comparable](key T, hash uintptr) (*entry[T], *T, weak.Pointe
 	}, k, wp
 }
 
-// lookup finds the entry in the overflow chain that has the provided key.
+// lookup finds the entry in the overflow chain that has the provided key and hash.
 //
-// Returns the key's canonical pointer and the weak pointer for that canonical pointer.
-func (e *entry[T]) lookup(key T) (*T, weak.Pointer[T]) {
+// Returns the key's canonical pointer, or nil if not found.
+func (e *entry[T]) lookup(key T, hash uintptr) *T {
+	// All entries in an overflow chain share the same hash, so a hash
+	// mismatch avoids dereferencing the weak pointer and comparing keys.
+	if e.hash != hash {
+		return nil
+	}
+	return e.lookupSlow(key)
+}
+
+func (e *entry[T]) lookupSlow(key T) *T {
 	for e != nil {
 		s := e.key.Value()
 		if s != nil && *s == key {
-			return s, e.key
+			return s
 		}
 		e = e.overflow.Load()
 	}
-	return nil, weak.Pointer[T]{}
+	return nil
 }
 
 // hasWeakPointer returns true if the provided weak pointer can be found in the overflow chain.
@@ -346,6 +354,17 @@ func (e *entry[T]) hasWeakPointer(wp weak.Pointer[T]) bool {
 		e = e.overflow.Load()
 	}
 	return false
+}
+
+// pruneDead removes dead entries from the overflow chain when wp is known to be dead.
+// In the common single-entry case, this avoids dereferencing wp via weak.Pointer.Value.
+//
+// The caller must hold the lock on e's parent node.
+func (e *entry[T]) pruneDead(wp weak.Pointer[T]) *entry[T] {
+	if e.key == wp && e.overflow.Load() == nil {
+		return nil
+	}
+	return e.prune()
 }
 
 // prune removes all entries in the overflow chain whose keys are nil.
