@@ -663,8 +663,12 @@ func (sl *sweepLocked) sweep(preserve bool) bool {
 			}
 		}
 	}
-	if hadSpecials && s.specials == nil {
-		spanHasNoSpecials(s)
+	if hadSpecials {
+		// Reset hint because sweep resets freeindex to 0 below.
+		s.specialsHint = nil
+		if s.specials == nil {
+			spanHasNoSpecials(s)
+		}
 	}
 
 	if traceAllocFreeEnabled() || debug.clobberfree != 0 || raceenabled || msanenabled || asanenabled {

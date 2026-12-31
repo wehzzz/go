@@ -387,10 +387,8 @@ func (span *mspan) incPinCounter(offset uintptr) {
 		// splice in record, fill in offset.
 		rec.special.offset = offset
 		rec.special.kind = _KindSpecialPinCounter
-		rec.special.next = *ref
 		rec.counter = 1
-		*ref = (*special)(unsafe.Pointer(rec))
-		spanHasSpecials(span)
+		span.specialSplice(ref, (*special)(unsafe.Pointer(rec)))
 	} else {
 		rec = (*specialPinCounter)(unsafe.Pointer(*ref))
 		rec.counter++
@@ -410,10 +408,7 @@ func (span *mspan) decPinCounter(offset uintptr) bool {
 	counter := (*specialPinCounter)(unsafe.Pointer(*ref))
 	counter.counter--
 	if counter.counter == 0 {
-		*ref = counter.special.next
-		if span.specials == nil {
-			spanHasNoSpecials(span)
-		}
+		span.specialUnlink(ref)
 		if pp := getg().m.p.ptr(); pp != nil && pp.pinCounterCache == nil {
 			counter.special.next = nil
 			pp.pinCounterCache = counter
@@ -431,12 +426,18 @@ func (span *mspan) decPinCounter(offset uintptr) bool {
 func pinnerGetPinCounter(addr unsafe.Pointer) *uintptr {
 	_, span, objIndex := findObject(uintptr(addr), 0, 0)
 	offset := objIndex * span.elemsize
+	mp := acquirem()
+	span.ensureSwept()
+	lock(&span.speciallock)
 	t, exists := span.specialFindSplicePoint(offset, _KindSpecialPinCounter)
-	if !exists {
-		return nil
+	var res *uintptr
+	if exists {
+		counter := (*specialPinCounter)(unsafe.Pointer(*t))
+		res = &counter.counter
 	}
-	counter := (*specialPinCounter)(unsafe.Pointer(*t))
-	return &counter.counter
+	unlock(&span.speciallock)
+	releasem(mp)
+	return res
 }
 
 // to be able to test that the GC panics when a pinned pointer is leaking, this
