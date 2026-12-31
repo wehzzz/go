@@ -511,6 +511,7 @@ type mspan struct {
 	limit                 uintptr       // end of data in span
 	speciallock           mutex         // guards specials list and changes to pinnerBits
 	specials              *special      // linked list of special records sorted by offset.
+	specialsHint          *special      // hint node in specials list to accelerate lookups/inserts.
 	userArenaChunkFree    addrRange     // interval for managing chunk allocation
 	largeType             *_type        // malloc header for large objects.
 }
@@ -1823,6 +1824,7 @@ func (span *mspan) init(base uintptr, npages uintptr) {
 	span.elemsize = 0
 	span.speciallock.key = 0
 	span.specials = nil
+	span.specialsHint = nil
 	span.needzero = 0
 	span.freeindex = 0
 	span.freeIndexForScan = 0
@@ -1972,13 +1974,14 @@ type special struct {
 	kind   byte     // kind of special
 }
 
+// Verify special.next is at offset 0 so (*special)(unsafe.Pointer(&s.next)) == s.
+const _ uint = -uint(unsafe.Offsetof(special{}.next))
+
 // spanHasSpecials marks a span as having specials in the arena bitmap.
-// The caller must hold s.speciallock and have just added one special.
+// The caller must hold s.speciallock and have just added the first special.
+//
+//go:noinline
 func spanHasSpecials(s *mspan) {
-	if s.specials.next != nil {
-		// The span already had specials, so its bit is already set.
-		return
-	}
 	arenaPage := (s.base() / pageSize) % pagesPerArena
 	ai := arenaIndex(s.base())
 	ha := mheap_.arenas[ai.l1()][ai.l2()]
@@ -1986,11 +1989,45 @@ func spanHasSpecials(s *mspan) {
 }
 
 // spanHasNoSpecials marks a span as having no specials in the arena bitmap.
+//
+//go:noinline
 func spanHasNoSpecials(s *mspan) {
 	arenaPage := (s.base() / pageSize) % pagesPerArena
 	ai := arenaIndex(s.base())
 	ha := mheap_.arenas[ai.l1()][ai.l2()]
 	atomic.And8(&ha.pageSpecials[arenaPage/8], ^(uint8(1) << (arenaPage % 8)))
+}
+
+// specialSplice inserts s at iter (a splice point returned by specialFindSplicePoint)
+// and updates span.specialsHint and the arena specials bitmap.
+// The caller must hold span.speciallock.
+func (span *mspan) specialSplice(iter **special, s *special) {
+	if span.specials == nil {
+		spanHasSpecials(span)
+	}
+	s.next = *iter
+	*iter = s
+	span.specialsHint = s
+}
+
+// specialUnlink removes *iter from span.specials and returns it,
+// updating span.specialsHint and the arena specials bitmap.
+// The caller must hold span.speciallock (or the world must be stopped).
+func (span *mspan) specialUnlink(iter **special) *special {
+	s := *iter
+	*iter = s.next
+	if span.specialsHint == s {
+		if iter == &span.specials {
+			span.specialsHint = nil
+		} else {
+			// iter is &prev.next, and next is at offset 0 of special.
+			span.specialsHint = (*special)(unsafe.Pointer(iter))
+		}
+	}
+	if s.next == nil && iter == &span.specials {
+		spanHasNoSpecials(span)
+	}
+	return s
 }
 
 // addspecial adds the special record s to the list of special records for
@@ -2021,9 +2058,7 @@ func addspecial(p unsafe.Pointer, s *special, force bool) bool {
 	if !exists || force {
 		// Splice in record, fill in offset.
 		s.offset = offset
-		s.next = *iter
-		*iter = s
-		spanHasSpecials(span)
+		span.specialSplice(iter, s)
 	}
 
 	unlock(&span.speciallock)
@@ -2056,12 +2091,7 @@ func removespecial(p unsafe.Pointer, kind uint8) *special {
 
 	iter, exists := span.specialFindSplicePoint(offset, kind)
 	if exists {
-		s := *iter
-		*iter = s.next
-		result = s
-	}
-	if span.specials == nil {
-		spanHasNoSpecials(span)
+		result = span.specialUnlink(iter)
 	}
 	unlock(&span.speciallock)
 	releasem(mp)
@@ -2071,22 +2101,27 @@ func removespecial(p unsafe.Pointer, kind uint8) *special {
 // Find a splice point in the sorted list and check for an already existing
 // record. Returns a pointer to the next-reference in the list predecessor.
 // Returns true, if the referenced item is an exact match.
+//
+// The caller must hold span.speciallock (or the world must be stopped).
 func (span *mspan) specialFindSplicePoint(offset uintptr, kind byte) (**special, bool) {
-	// Find splice point, check for existing record.
+	// Start from specialsHint if it strictly precedes (offset, kind),
+	// avoiding O(N) traversal for sequential allocations, lookups, and
+	// paired specials (e.g. weak handle followed by cleanup).
 	iter := &span.specials
-	s := *iter
-	for s != nil && s.offset < offset {
-		iter = &s.next
-		s = *iter
+	if h := span.specialsHint; h != nil && (h.offset < offset || h.offset == offset && h.kind < kind) {
+		iter = &h.next
 	}
-	for s != nil && s.offset == offset {
-		if s.kind >= kind {
+	for {
+		s := *iter
+		if s == nil || s.offset > offset {
+			return iter, false
+		}
+		if s.offset == offset && s.kind >= kind {
 			return iter, s.kind == kind
 		}
+		span.specialsHint = s
 		iter = &s.next
-		s = *iter
 	}
-	return iter, false
 }
 
 // The described object has a finalizer set for it.
@@ -2255,8 +2290,7 @@ func getCleanupContext(ptr uintptr, cleanupID uint64) *specialCheckFinalizer {
 			if offset == s.offset && _KindSpecialCheckFinalizer == s.kind &&
 				(*specialCheckFinalizer)(unsafe.Pointer(s)).cleanupID == cleanupID {
 				// The special is a cleanup and contains a matching cleanup id.
-				*iter = s.next
-				found = (*specialCheckFinalizer)(unsafe.Pointer(s))
+				found = (*specialCheckFinalizer)(unsafe.Pointer(span.specialUnlink(iter)))
 				break
 			}
 			if offset < s.offset || (offset == s.offset && _KindSpecialCheckFinalizer < s.kind) {
@@ -2305,8 +2339,7 @@ func clearCleanupContext(ptr uintptr, cleanupID uint64) {
 			if offset == s.offset && _KindSpecialCheckFinalizer == s.kind &&
 				(*specialCheckFinalizer)(unsafe.Pointer(s)).cleanupID == cleanupID {
 				// The special is a cleanup and contains a matching cleanup id.
-				*iter = s.next
-				found = s
+				found = span.specialUnlink(iter)
 				break
 			}
 			if offset < s.offset || (offset == s.offset && _KindSpecialCheckFinalizer < s.kind) {
@@ -2317,9 +2350,6 @@ func clearCleanupContext(ptr uintptr, cleanupID uint64) {
 			// Try the next special.
 			iter = &s.next
 		}
-	}
-	if span.specials == nil {
-		spanHasNoSpecials(span)
 	}
 	unlock(&span.speciallock)
 	releasem(mp)
@@ -2746,12 +2776,14 @@ type specialSecret struct {
 
 // specialsIter helps iterate over specials lists.
 type specialsIter struct {
+	span  *mspan
+	prev  *special
 	pprev **special
 	s     *special
 }
 
 func newSpecialsIter(span *mspan) specialsIter {
-	return specialsIter{&span.specials, span.specials}
+	return specialsIter{span: span, pprev: &span.specials, s: span.specials}
 }
 
 func (i *specialsIter) valid() bool {
@@ -2759,6 +2791,7 @@ func (i *specialsIter) valid() bool {
 }
 
 func (i *specialsIter) next() {
+	i.prev = i.s
 	i.pprev = &i.s.next
 	i.s = *i.pprev
 }
@@ -2769,6 +2802,9 @@ func (i *specialsIter) unlinkAndNext() *special {
 	cur := i.s
 	i.s = cur.next
 	*i.pprev = i.s
+	if i.span.specialsHint == cur {
+		i.span.specialsHint = i.prev
+	}
 	return cur
 }
 

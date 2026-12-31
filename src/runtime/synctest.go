@@ -433,9 +433,7 @@ func getOrSetBubbleSpecial(p unsafe.Pointer, bubbleid uint64, add bool) (assoc i
 		s.bubbleid = bubbleid
 		s.special.kind = _KindSpecialBubble
 		s.special.offset = offset
-		s.special.next = *iter
-		*iter = (*special)(unsafe.Pointer(s))
-		spanHasSpecials(span)
+		span.specialSplice(iter, (*special)(unsafe.Pointer(s)))
 		assoc = bubbleAssocCurrentBubble
 	} else {
 		// p is not associated with a bubble.

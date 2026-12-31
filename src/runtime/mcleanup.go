@@ -250,8 +250,7 @@ func (c Cleanup) Stop() {
 			if offset == s.offset && _KindSpecialCleanup == s.kind &&
 				(*specialCleanup)(unsafe.Pointer(s)).id == c.id {
 				// The special is a cleanup and contains a matching cleanup id.
-				*iter = s.next
-				found = s
+				found = span.specialUnlink(iter)
 				break
 			}
 			if offset < s.offset || (offset == s.offset && _KindSpecialCleanup < s.kind) {
@@ -262,9 +261,6 @@ func (c Cleanup) Stop() {
 			// Try the next special.
 			iter = &s.next
 		}
-	}
-	if span.specials == nil {
-		spanHasNoSpecials(span)
 	}
 	unlock(&span.speciallock)
 	releasem(mp)
